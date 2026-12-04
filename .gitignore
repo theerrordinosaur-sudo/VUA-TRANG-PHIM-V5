@@ -1,0 +1,9 @@
+# KHÔNG BAO GIỜ đưa file chưa mã hoá lên repo public
+*.blend
+*.blend1
+*.png
+*.jpg
+*.exr
+*.mp4
+*.tar
+ra/

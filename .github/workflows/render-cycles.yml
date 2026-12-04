@@ -1,0 +1,180 @@
+# Render Cycles / dựng cảnh Blender song song trên GitHub Actions (miễn phí, repo public).
+# Mọi file vào/ra đều MÃ HOÁ bằng secret RENDER_KEY (AES-256, openssl pbkdf2).
+name: Blender cloud (render Cycles / dung canh)
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_enc:
+        description: "File .blend đã mã hoá trong repo (vd: canh/nhom.blend.enc)"
+        required: true
+      che_do:
+        description: "render = render Cycles; dung-canh = chạy script rồi lưu .blend mới"
+        type: choice
+        options: [render, dung-canh]
+        default: render
+      script_enc:
+        description: "(Tuỳ chọn) script Python đã mã hoá, chạy trước khi render/lưu"
+        required: false
+        default: ""
+      frame_start:
+        description: "Frame bắt đầu"
+        default: "1"
+      frame_end:
+        description: "Frame kết thúc"
+        default: "1"
+      so_may:
+        description: "Số máy chạy song song (1-20)"
+        default: "10"
+      samples:
+        description: "Samples Cycles (để trống = giữ như trong file)"
+        required: false
+        default: ""
+      blender_version:
+        description: "Phiên bản Blender (Linux x64)"
+        default: "4.2.5"
+
+jobs:
+  chia-viec:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        shell: python
+        env:
+          S: ${{ inputs.frame_start }}
+          E: ${{ inputs.frame_end }}
+          N: ${{ inputs.so_may }}
+          MODE: ${{ inputs.che_do }}
+        run: |
+          import os, json
+          s, e = int(os.environ["S"]), int(os.environ["E"])
+          n = max(1, min(20, int(os.environ["N"])))
+          if os.environ["MODE"] == "dung-canh":
+              chunks = [{"id": 0, "s": s, "e": s}]
+          else:
+              total = e - s + 1
+              n = min(n, total)
+              size = -(-total // n)
+              chunks = [{"id": i, "s": s + i * size, "e": min(e, s + (i + 1) * size - 1)}
+                        for i in range(n) if s + i * size <= e]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": chunks}) + "\n")
+          print(chunks)
+
+  chay:
+    needs: chia-viec
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.chia-viec.outputs.matrix) }}
+    env:
+      RENDER_KEY: ${{ secrets.RENDER_KEY }}
+      BV: ${{ inputs.blender_version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Kiểm tra secret
+        env:
+          F: ${{ inputs.file_enc }}
+        run: |
+          if [ "$F" = "TEST" ]; then
+            [ -n "$RENDER_KEY" ] || echo "RENDER_KEY=test" >> "$GITHUB_ENV"
+          elif [ -z "$RENDER_KEY" ]; then
+            echo "::error::Chưa đặt secret RENDER_KEY"; exit 1
+          fi
+
+      - name: Cache Blender
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-${{ inputs.blender_version }}-linux-x64
+
+      - name: Tải Blender
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          MINOR="${BV%.*}"
+          mkdir -p ~/blender
+          curl -fL --retry 4 "https://download.blender.org/release/Blender${MINOR}/blender-${BV}-linux-x64.tar.xz" \
+            | tar -xJ -C ~/blender --strip-components=1
+
+      - name: Thư viện hệ thống
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxi6 libxrender1 libxkbcommon0 libsm6 libgl1 libegl1 >/dev/null
+
+      - name: Giải mã đầu vào
+        env:
+          F: ${{ inputs.file_enc }}
+          SC: ${{ inputs.script_enc }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/vao" "$RUNNER_TEMP/ra"
+          if [ "$F" = "TEST" ]; then
+            ~/blender/blender -b --factory-startup --python-expr \
+              "import bpy; bpy.ops.wm.save_as_mainfile(filepath='$RUNNER_TEMP/vao/canh.blend')"
+            exit 0
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RENDER_KEY \
+            -in "$F" -out "$RUNNER_TEMP/vao/canh.blend"
+          if [ -n "$SC" ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RENDER_KEY \
+              -in "$SC" -out "$RUNNER_TEMP/vao/script.py"
+          fi
+
+      - name: Chạy Blender
+        env:
+          MODE: ${{ inputs.che_do }}
+          SAMPLES: ${{ inputs.samples }}
+          FS: ${{ matrix.s }}
+          FE: ${{ matrix.e }}
+        run: |
+          B=~/blender/blender
+          ARGS=(-b "$RUNNER_TEMP/vao/canh.blend" -noaudio)
+          if [ -f "$RUNNER_TEMP/vao/script.py" ]; then ARGS+=(--python "$RUNNER_TEMP/vao/script.py"); fi
+          ARGS+=(--python cong-cu/cai-dat-cycles.py)
+          if [ "$MODE" = "dung-canh" ]; then
+            ARGS+=(--python-expr "import bpy; bpy.ops.wm.save_as_mainfile(filepath='$RUNNER_TEMP/ra/canh-moi.blend', compress=True)")
+          else
+            ARGS+=(-o "$RUNNER_TEMP/ra/f_####" -F PNG -x 1 -s "$FS" -e "$FE" -a)
+          fi
+          ARGS+=(-- --samples "$SAMPLES")
+          set -o pipefail
+          "$B" "${ARGS[@]}" 2>&1 | grep --line-buffered -vE "Sample [0-9]+/|Path Tracing|Synchroniz|Updating" || true
+          ls -la "$RUNNER_TEMP/ra"
+          if [ -z "$(ls -A "$RUNNER_TEMP/ra")" ]; then echo "::error::Blender không xuất ra file nào"; exit 1; fi
+
+      - name: Mã hoá đầu ra
+        run: |
+          tar -C "$RUNNER_TEMP/ra" -cf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 \
+            -pass env:RENDER_KEY -out "$RUNNER_TEMP/phan-${{ matrix.id }}.tar.enc"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phan-${{ matrix.id }}
+          path: ${{ runner.temp }}/phan-${{ matrix.id }}.tar.enc
+          retention-days: 3
+          compression-level: 0
+
+  gom:
+    needs: chay
+    if: always() && needs.chay.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: phan-*
+          path: phan
+          merge-multiple: true
+      - run: ls -la phan
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KET-QUA-ma-hoa
+          path: phan/*.tar.enc
+          retention-days: 7
+          compression-level: 0
